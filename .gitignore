@@ -1,0 +1,4 @@
+out/
+sets/
+node_modules/
+*.log
