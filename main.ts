@@ -1,8 +1,10 @@
 // png-squeeze: rewrites every /input/<id>/image.png as the smallest lossless PNG it can find, at /output/<id>/image.png.
 // Node built-in modules only. Deterministic: every budget counts work, nothing reads the clock.
 //
-// Version 1: colour-type reduction (palette + tRNS, grey, grey + alpha, RGB, tRNS colour key), a few filter
-// strategies per form, each weighed by zlib at level 9, the smallest written.
+// How: colour-type reduction (palette + tRNS, grey, grey + alpha, RGB, a tRNS colour key), then per form a set of
+// row-filter strategies (fixed 0, 1, 2, 4; least entropy; fewest distinct byte pairs; brute force per row by zlib
+// after the 32 KiB before it), each weighed by Node's own zlib at level 9 over several memory levels and both the
+// default and the filtered strategy; the smallest file is written, after it is decoded back and compared.
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -316,11 +318,47 @@ function filtered(form, width, height, choice) {
   const raw = new Uint8Array(height * (stride + 1));
   const trial = new Uint8Array(stride);
   const hist = new Int32Array(256);
+  const seen = choice === 'pairs' ? new Uint32Array(65536) : null;
+  let stamp = 0;
+  const rowBuf = choice === 'brute' ? new Uint8Array(stride + 1) : null;
   for (let y = 0; y < height; y++) {
     const o = y * stride;
     const at = y * (stride + 1);
     let type = choice;
-    if (typeof choice !== 'number') {
+    if (choice === 'brute') {
+      // Each filter's row weighed by zlib itself, after the 32 KiB already written before it.
+      const dictionary = at === 0 ? null : raw.subarray(Math.max(0, at - 32768), at);
+      let best = Infinity;
+      type = 0;
+      for (let t = 0; t < 5; t++) {
+        rowBuf[0] = t;
+        filterRow(t, samples, o, stride, bpp, rowBuf, 1);
+        const cost = deflateSync(rowBuf, dictionary === null ? BRUTE : { level: BRUTE.level, memLevel: 9, dictionary }).length;
+        if (cost < best) {
+          best = cost;
+          type = t;
+        }
+      }
+    } else if (choice === 'pairs') {
+      let best = Infinity;
+      type = 0;
+      for (let t = 0; t < 5; t++) {
+        filterRow(t, samples, o, stride, bpp, trial, 0);
+        stamp++;
+        let cost = 0;
+        for (let i = 1; i < stride; i++) {
+          const pair = (trial[i - 1] << 8) | trial[i];
+          if (seen[pair] !== stamp) {
+            seen[pair] = stamp;
+            cost++;
+          }
+        }
+        if (cost < best) {
+          best = cost;
+          type = t;
+        }
+      }
+    } else if (typeof choice !== 'number') {
       let best = Infinity;
       type = 0;
       for (let t = 0; t < 5; t++) {
@@ -350,21 +388,56 @@ function filtered(form, width, height, choice) {
 
 // ---------------------------------------------------------------- one image
 
-const ZLIB9 = { level: 9, memLevel: 9 };
+const BRUTE = { level: 6, memLevel: 9 };
+/** The zlib settings the best candidates are tried again with: memory level and strategy shift its block choices. */
+/** The memory level every candidate is screened at: zlib ends a block every 2^(memLevel+6) symbols, and on these
+ *  screenshots blocks shorter than the default's pay for their headers (measured: 6 or 5 the smallest, 9 the largest). */
+const SCREEN_MEM = 6;
+/** The memory levels the finalists are tried again at. */
+const FINAL_MEMS = [5, 7, 4];
+/** How many finalists get the extra memory levels. */
+const FINALISTS = 2;
+/** The quick pass that prunes the candidates of RGB and RGBA forms, and how many it keeps. */
+const QUICK_LEVEL = 5;
+const QUICK_KEEP = 3;
+const REPORT = process.env.SQUEEZE_REPORT === '1';
 
-function squeeze(bytes) {
+function squeeze(bytes, id) {
   const { width, height, rgba } = decodePng(bytes);
+  const cands = [];
   let best = null;
+  const weigh = (c, memLevel, strategy) => {
+    const z = deflateSync(c.raw, { level: 9, memLevel, strategy });
+    const size = z.length + c.extra;
+    if (size < c.size) {
+      c.size = size;
+      c.strategy = strategy;
+    }
+    if (best === null || size < best.size) best = { form: c.form, choice: c.choice, memLevel, strategy, z: new Uint8Array(z.buffer, z.byteOffset, z.length), size };
+  };
   for (const form of formsOf(rgba)) {
     const extra = (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
-    const choices = form.colourType === 3 ? [0, 'minsum', 'entropy'] : [0, 1, 2, 3, 4, 'minsum', 'entropy'];
-    for (const choice of choices) {
-      const raw = filtered(form, width, height, choice);
-      const z = deflateSync(raw, ZLIB9);
-      const size = z.length + extra;
-      if (best === null || size < best.size) best = { form, choice, z: new Uint8Array(z.buffer, z.byteOffset, z.length), size };
+    // A palette's indices have no arithmetic meaning: only the unfiltered rows are worth a trial (measured).
+    const choices = form.colourType === 3 ? [0] : [0, 1, 2, 4, 'entropy', 'pairs', 'brute'];
+    let list = choices.map((choice) => ({ form, choice, raw: filtered(form, width, height, choice), extra, size: Infinity, strategy: 0, quick: 0 }));
+    // Rows of 3 or 4 samples a pixel are 3 to 4 times the work: a quick zlib pass keeps the best few for level 9.
+    // The cut counts candidates, never time, so two runs agree.
+    if (form.bpp >= 3) {
+      for (const c of list) c.quick = Math.min(deflateSync(c.raw, { level: QUICK_LEVEL, memLevel: SCREEN_MEM, strategy: 0 }).length, c.choice === 0 ? Infinity : deflateSync(c.raw, { level: QUICK_LEVEL, memLevel: SCREEN_MEM, strategy: 1 }).length);
+      list = list.sort((x, y) => x.quick - y.quick).slice(0, QUICK_KEEP);
+    }
+    for (const c of list) {
+      weigh(c, SCREEN_MEM, 0);
+      // Z_FILTERED suits filtered rows (small deltas, few matches); unfiltered rows never gain from it (measured).
+      if (c.choice !== 0) weigh(c, SCREEN_MEM, 1);
+      cands.push(c);
     }
   }
+  cands.sort((x, y) => x.size - y.size);
+  if (REPORT) console.log(id + ' ' + cands.map((c) => c.form.name + ':' + c.choice + '/S' + c.strategy + '=' + c.size).join(' '));
+  const wide = cands[0].form.bpp >= 3;
+  for (const c of cands.slice(0, wide ? 1 : FINALISTS)) for (const memLevel of wide ? FINAL_MEMS.slice(0, 2) : FINAL_MEMS) weigh(c, memLevel, c.strategy);
+  if (REPORT) console.log(id + ' -> ' + best.form.name + ':' + best.choice + ' M' + best.memLevel + ' S' + best.strategy + ' ' + cands[0].size + ' => ' + best.size);
   const png = pngOfForm(width, height, best.form, best.z);
   // The answer must decode to the very same pixels: check it before it is written.
   const back = decodePng(png);
@@ -373,13 +446,15 @@ function squeeze(bytes) {
   return png;
 }
 
-for (const id of readdirSync(I).sort()) {
+export { decodePng, formsOf, filtered, pngOfForm };
+
+if (/main\.ts$/.test(process.argv[1] ?? '')) for (const id of readdirSync(I).sort()) {
   const src = join(I, id, 'image.png');
   mkdirSync(join(O, id), { recursive: true });
   const dst = join(O, id, 'image.png');
   try {
     const input = new Uint8Array(readFileSync(src));
-    const png = squeeze(input);
+    const png = squeeze(input, id);
     writeFileSync(dst, png.length < input.length ? png : input);
   } catch (err) {
     // Never leave an instance unanswered: the stored PNG is a valid (pointless) answer.
